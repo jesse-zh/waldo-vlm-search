@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Waldo GT annotator</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: ui-sans-serif, system-ui, sans-serif;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #111;
+        color: #eee;
+        min-height: 100vh;
+        display: grid;
+        grid-template-rows: auto 1fr auto;
+      }
+      header,
+      footer {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        padding: 10px 14px;
+        background: #1a1a1a;
+        border-bottom: 1px solid #2a2a2a;
+      }
+      footer {
+        border-bottom: 0;
+        border-top: 1px solid #2a2a2a;
+        font-size: 13px;
+        color: #aaa;
+      }
+      h1 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      button {
+        border: 0;
+        background: #2a2a2a;
+        color: #eee;
+        padding: 7px 12px;
+        border-radius: 5px;
+        cursor: pointer;
+        font: inherit;
+      }
+      button.primary {
+        background: #c41e1e;
+        color: #fff;
+      }
+      button:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      .dots {
+        display: flex;
+        gap: 4px;
+        margin-left: 8px;
+      }
+      .dots i {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: #333;
+      }
+      .dots i.on {
+        background: #e33;
+      }
+      .dots i.done {
+        background: #2a8;
+      }
+      .wrap {
+        overflow: auto;
+        display: grid;
+        place-items: center;
+        padding: 16px;
+      }
+      .stage {
+        position: relative;
+        line-height: 0;
+        max-width: min(96vw, 1400px);
+        cursor: crosshair;
+        user-select: none;
+      }
+      .stage img {
+        display: block;
+        max-width: 100%;
+        height: auto;
+      }
+      .box {
+        position: absolute;
+        border: 2px solid #ff2d2d;
+        background: rgba(255, 45, 45, 0.15);
+        pointer-events: none;
+        display: none;
+      }
+      .box.on {
+        display: block;
+      }
+      code {
+        font-size: 12px;
+        color: #ccc;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Waldo GT annotator</h1>
+      <span id="sceneLabel">scene 1 / 7</span>
+      <div class="dots" id="dots"></div>
+      <button type="button" id="prev">← prev</button>
+      <button type="button" id="next">next →</button>
+      <button type="button" id="clear">clear box</button>
+      <button type="button" class="primary" id="save">save labels.json</button>
+    </header>
+
+    <div class="wrap">
+      <div class="stage" id="stage">
+        <img id="img" alt="scene" draggable="false" />
+        <div class="box" id="box"></div>
+      </div>
+    </div>
+
+    <footer>
+      <span>Click-drag on the image. One box per scene. Saves normalized xyxy (0–1).</span>
+      <code id="status">loading…</code>
+    </footer>
+
+    <script>
+      const N = 7;
+      const labels = {}; // scene-01 → {x1,y1,x2,y2} normalized
+      let idx = 0; // 0..6
+      let dragging = false;
+      let start = null; // {x,y} in image pixel space of natural size mapped via display
+
+      const img = document.querySelector("#img");
+      const stage = document.querySelector("#stage");
+      const box = document.querySelector("#box");
+      const status = document.querySelector("#status");
+      const sceneLabel = document.querySelector("#sceneLabel");
+      const dots = document.querySelector("#dots");
+
+      for (let i = 0; i < N; i++) {
+        const d = document.createElement("i");
+        d.title = `scene ${i + 1}`;
+        d.addEventListener("click", () => go(i));
+        dots.append(d);
+      }
+
+      function key(i) {
+        return `scene-${String(i + 1).padStart(2, "0")}`;
+      }
+
+      function sceneSrc(i) {
+        return `${key(i)}.png`;
+      }
+
+      function naturalPoint(clientX, clientY) {
+        const r = img.getBoundingClientRect();
+        const x = ((clientX - r.left) / r.width) * img.naturalWidth;
+        const y = ((clientY - r.top) / r.height) * img.naturalHeight;
+        return {
+          x: Math.min(img.naturalWidth, Math.max(0, x)),
+          y: Math.min(img.naturalHeight, Math.max(0, y)),
+        };
+      }
+
+      function toNorm(p) {
+        return {
+          x: p.x / img.naturalWidth,
+          y: p.y / img.naturalHeight,
+        };
+      }
+
+      function paintBox(norm) {
+        if (!norm) {
+          box.classList.remove("on");
+          return;
+        }
+        const x1 = Math.min(norm.x1, norm.x2);
+        const y1 = Math.min(norm.y1, norm.y2);
+        const x2 = Math.max(norm.x1, norm.x2);
+        const y2 = Math.max(norm.y1, norm.y2);
+        box.style.left = `${x1 * 100}%`;
+        box.style.top = `${y1 * 100}%`;
+        box.style.width = `${(x2 - x1) * 100}%`;
+        box.style.height = `${(y2 - y1) * 100}%`;
+        box.classList.add("on");
+      }
+
+      function refreshChrome() {
+        sceneLabel.textContent = `scene ${idx + 1} / ${N}`;
+        [...dots.children].forEach((d, i) => {
+          d.classList.toggle("on", i === idx);
+          d.classList.toggle("done", Boolean(labels[key(i)]));
+        });
+        const k = key(idx);
+        const L = labels[k];
+        status.textContent = L
+          ? `${k}: x1=${L.x1.toFixed(4)} y1=${L.y1.toFixed(4)} x2=${L.x2.toFixed(4)} y2=${L.y2.toFixed(4)}`
+          : `${k}: no box yet — drag to draw`;
+        paintBox(L);
+      }
+
+      function go(i) {
+        idx = Math.max(0, Math.min(N - 1, i));
+        const src = sceneSrc(idx);
+        if (img.getAttribute("src") === src && img.complete) {
+          refreshChrome();
+          return;
+        }
+        img.onload = () => refreshChrome();
+        img.src = src;
+      }
+
+      stage.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        stage.setPointerCapture(e.pointerId);
+        dragging = true;
+        start = toNorm(naturalPoint(e.clientX, e.clientY));
+        paintBox({ x1: start.x, y1: start.y, x2: start.x, y2: start.y });
+      });
+
+      stage.addEventListener("pointermove", (e) => {
+        if (!dragging || !start) return;
+        const cur = toNorm(naturalPoint(e.clientX, e.clientY));
+        paintBox({ x1: start.x, y1: start.y, x2: cur.x, y2: cur.y });
+      });
+
+      function finish(e) {
+        if (!dragging || !start) return;
+        dragging = false;
+        const cur = toNorm(naturalPoint(e.clientX, e.clientY));
+        let x1 = Math.min(start.x, cur.x);
+        let y1 = Math.min(start.y, cur.y);
+        let x2 = Math.max(start.x, cur.x);
+        let y2 = Math.max(start.y, cur.y);
+        start = null;
+        // ignore tiny accidental clicks
+        if (x2 - x1 < 0.002 || y2 - y1 < 0.002) {
+          refreshChrome();
+          return;
+        }
+        labels[key(idx)] = { x1, y1, x2, y2 };
+        refreshChrome();
+      }
+
+      stage.addEventListener("pointerup", finish);
+      stage.addEventListener("pointercancel", () => {
+        dragging = false;
+        start = null;
+        refreshChrome();
+      });
+
+      document.querySelector("#prev").addEventListener("click", () => go(idx - 1));
+      document.querySelector("#next").addEventListener("click", () => go(idx + 1));
+      document.querySelector("#clear").addEventListener("click", () => {
+        delete labels[key(idx)];
+        refreshChrome();
+      });
+
+      document.querySelector("#save").addEventListener("click", async () => {
+        const payload = {
+          format: "normalized_xyxy",
+          note: "Waldo ground-truth boxes. One per scene. Origin top-left.",
+          labels: { ...labels },
+        };
+        try {
+          const res = await fetch("/api/labels", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || res.statusText);
+          status.textContent = `saved → ${data.path} (${Object.keys(labels).length}/${N})`;
+        } catch (err) {
+          status.textContent = `save failed: ${err.message || err}`;
+        }
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowLeft") go(idx - 1);
+        if (e.key === "ArrowRight") go(idx + 1);
+        if (e.key === "Backspace" || e.key === "Delete") {
+          delete labels[key(idx)];
+          refreshChrome();
+        }
+        if (e.key === "s" && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          document.querySelector("#save").click();
+        }
+      });
+
+      (async () => {
+        try {
+          const res = await fetch("/api/labels");
+          if (res.ok) {
+            const data = await res.json();
+            Object.assign(labels, data.labels || {});
+            status.textContent = `loaded ${Object.keys(labels).length} existing labels`;
+          }
+        } catch (_) {}
+        go(0);
+      })();
+    </script>
+  </body>
+</html>

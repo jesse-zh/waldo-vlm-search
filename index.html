@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VLM finds Waldo</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: ui-sans-serif, system-ui, sans-serif;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #111;
+        color: #eee;
+        min-height: 100vh;
+        display: grid;
+        grid-template-rows: auto 1fr auto;
+      }
+      header,
+      footer {
+        padding: 12px 16px;
+        background: #1a1a1a;
+        border-bottom: 1px solid #2a2a2a;
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      footer {
+        border-bottom: 0;
+        border-top: 1px solid #2a2a2a;
+        font-size: 13px;
+        color: #aaa;
+      }
+      h1 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      button {
+        border: 0;
+        background: #e11;
+        color: #fff;
+        padding: 8px 14px;
+        border-radius: 6px;
+        cursor: pointer;
+        font: inherit;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .meta {
+        font-size: 13px;
+        color: #9a9a9a;
+      }
+      .timer {
+        font-variant-numeric: tabular-nums;
+        font-size: 14px;
+        font-weight: 600;
+        color: #7ec8ff;
+        min-width: 7.5em;
+      }
+      .feedback {
+        font-size: 14px;
+        font-weight: 600;
+        color: #ffb020;
+      }
+      .feedback.hit {
+        color: #3ddc84;
+      }
+      .stage-wrap {
+        display: grid;
+        place-items: center;
+        padding: 16px;
+        overflow: auto;
+      }
+      .stage {
+        position: relative;
+        max-width: min(96vw, 1400px);
+        line-height: 0;
+      }
+      .stage img.scene {
+        max-width: 100%;
+        height: auto;
+        display: block;
+        border-radius: 4px;
+      }
+      .pin {
+        position: absolute;
+        width: 28px;
+        height: 28px;
+        margin-left: -14px;
+        margin-top: -28px;
+        pointer-events: none;
+        display: none;
+        z-index: 2;
+        filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.6));
+      }
+      .pin.on {
+        display: block;
+      }
+      .pin svg {
+        width: 28px;
+        height: 28px;
+      }
+      .ring {
+        position: absolute;
+        width: 56px;
+        height: 56px;
+        margin-left: -28px;
+        margin-top: -28px;
+        border: 3px solid #ff2d2d;
+        border-radius: 50%;
+        pointer-events: none;
+        display: none;
+        z-index: 1;
+        box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.28);
+      }
+      .ring.on {
+        display: block;
+      }
+      .ring.hit {
+        border-color: #3ddc84;
+      }
+      pre {
+        margin: 0;
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 8em;
+        overflow: auto;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>VLM plays Where's Waldo?</h1>
+      <span class="meta" id="status">idle — hit Start</span>
+      <span class="timer" id="timer">0.000s</span>
+      <span class="feedback" id="feedback"></span>
+      <button id="start" type="button">Start</button>
+      <button id="stop" type="button" disabled>Stop</button>
+    </header>
+
+    <div class="stage-wrap">
+      <div class="stage" id="stage">
+        <img class="scene" id="scene" alt="scene" />
+        <div class="ring" id="ring"></div>
+        <div class="pin" id="pin" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="#ff2d2d">
+            <path d="M12 2C8.1 2 5 5.1 5 9c0 5.2 7 13 7 13s7-7.8 7-13c0-3.9-3.1-7-7-7zm0 9.5A2.5 2.5 0 1 1 12 6a2.5 2.5 0 0 1 0 5.5z" />
+          </svg>
+        </div>
+      </div>
+    </div>
+
+    <footer>
+      <pre id="log">ready</pre>
+    </footer>
+
+    <script>
+      const MAX_ROUNDS = 4;
+      const HOLD_MS = 5000;
+      const ROUND_PAUSE_MS = 600;
+
+      const sceneEl = document.querySelector("#scene");
+      const pinEl = document.querySelector("#pin");
+      const ringEl = document.querySelector("#ring");
+      const statusEl = document.querySelector("#status");
+      const timerEl = document.querySelector("#timer");
+      const feedbackEl = document.querySelector("#feedback");
+      const logEl = document.querySelector("#log");
+      const startBtn = document.querySelector("#start");
+      const stopBtn = document.querySelector("#stop");
+
+      let stopped = true;
+      let sceneStartPerf = 0;
+      let timerRaf = 0;
+      let activeRun = null;
+      let SCENES = [];
+      let NUM_SCENES = 0;
+
+      function setStatus(t) { statusEl.textContent = t; }
+      function setFeedback(t, hit) {
+        feedbackEl.textContent = t || "";
+        feedbackEl.classList.toggle("hit", !!hit);
+      }
+      function log(t) { logEl.textContent = t; }
+      function formatElapsed(ms) { return `${(ms / 1000).toFixed(3)}s`; }
+      function sceneElapsedMs() { return performance.now() - sceneStartPerf; }
+      function tickTimer() {
+        timerEl.textContent = formatElapsed(sceneElapsedMs());
+        timerRaf = requestAnimationFrame(tickTimer);
+      }
+      function startSceneTimer() {
+        cancelAnimationFrame(timerRaf);
+        sceneStartPerf = performance.now();
+        timerEl.textContent = "0.000s";
+        timerRaf = requestAnimationFrame(tickTimer);
+      }
+      function stopSceneTimer() {
+        cancelAnimationFrame(timerRaf);
+        timerRaf = 0;
+        timerEl.textContent = formatElapsed(sceneElapsedMs());
+      }
+      function clearPin() {
+        pinEl.classList.remove("on");
+        ringEl.classList.remove("on", "hit");
+      }
+      function dropPin(x, y, hit) {
+        const left = `${x * 100}%`;
+        const top = `${y * 100}%`;
+        pinEl.style.left = left;
+        pinEl.style.top = top;
+        ringEl.style.left = left;
+        ringEl.style.top = top;
+        pinEl.classList.add("on");
+        ringEl.classList.add("on");
+        ringEl.classList.toggle("hit", !!hit);
+      }
+      function sceneSrc(n) {
+        return `scene-${String(n).padStart(2, "0")}.png`;
+      }
+      function roundLabel(r) {
+        if (r === 1) return "full";
+        if (r === 2) return "1/4 column";
+        if (r === 3) return "1/16 column";
+        return "1/16 × 1/4 band";
+      }
+      function showScene(n) {
+        clearPin();
+        setFeedback("");
+        sceneEl.src = sceneSrc(n);
+        return new Promise((resolve) => {
+          if (sceneEl.complete) resolve();
+          else sceneEl.onload = () => resolve();
+        });
+      }
+      function sleep(ms) {
+        return new Promise((r) => setTimeout(r, ms));
+      }
+
+      async function loadConfig() {
+        const res = await fetch("/api/config");
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || res.statusText);
+        SCENES = data.scenes || [];
+        NUM_SCENES = SCENES.length;
+        return data;
+      }
+
+      async function startRun() {
+        const res = await fetch("/api/run/start", { method: "POST", body: "{}" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || res.statusText);
+        activeRun = data;
+        return data;
+      }
+
+      async function find(scene, round) {
+        const res = await fetch("/api/find", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scene,
+            round,
+            scene_elapsed_ms: sceneElapsedMs(),
+            client_t_ms: Date.now(),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || res.statusText);
+        return data;
+      }
+
+      async function runScene(n) {
+        await showScene(n);
+        if (stopped) return { stopped: true };
+        startSceneTimer();
+        const history = [];
+
+        for (let round = 1; round <= MAX_ROUNDS; round++) {
+          if (stopped) {
+            stopSceneTimer();
+            return { stopped: true };
+          }
+          setStatus(`scene ${n}/${NUM_SCENES} — round ${round}/${MAX_ROUNDS} (${roundLabel(round)}) · asking model…`);
+          log(
+            `scene ${n} round ${round}/${MAX_ROUNDS} (${roundLabel(round)}): searching…\n` +
+              (activeRun ? `recording → ${activeRun.path}\n` : "") +
+              (history.length
+                ? "prior:\n" + history.map((h) =>
+                    `  r${h.round}: ${h.hit ? "RIGHT" : "wrong"}` +
+                    (h.pin_ok ? ` @ (${h.x.toFixed(4)}, ${h.y.toFixed(4)})` : " (no pin)")
+                  ).join("\n")
+                : ""),
+          );
+
+          let result;
+          try {
+            result = await find(n, round);
+          } catch (err) {
+            stopSceneTimer();
+            log(`scene ${n} round ${round}: ERROR — ${err.message || err}`);
+            setStatus(`scene ${n}/${NUM_SCENES} — error`);
+            setFeedback("error");
+            await sleep(HOLD_MS);
+            return { error: true };
+          }
+          if (stopped) {
+            stopSceneTimer();
+            return { stopped: true };
+          }
+
+          if (result.pin_ok) dropPin(result.x, result.y, result.hit);
+          if (result.recording) activeRun = { ...activeRun, ...result.recording };
+          history.push({
+            round, hit: !!result.hit, pin_ok: !!result.pin_ok, x: result.x, y: result.y,
+          });
+          const recBit = result.recording
+            ? `\nrecorded: ${result.recording.path} #${result.recording.guess_index} @ ${result.recording.recorded_at}`
+            : "";
+
+          if (result.hit) {
+            stopSceneTimer();
+            setFeedback("right", true);
+            setStatus(`scene ${n}/${NUM_SCENES} — right on round ${round} @ (${result.x.toFixed(3)}, ${result.y.toFixed(3)}) · ${timerEl.textContent} · holding 5s`);
+            log(
+              `scene ${n}: RIGHT (round ${round} / ${roundLabel(round)})\n` +
+                `full-image pin: (${result.x.toFixed(4)}, ${result.y.toFixed(4)})\n` +
+                `scene time: ${timerEl.textContent}` + recBit +
+                `\nmodel: ${result.model}\nnote: ${result.note || ""}`,
+            );
+            await sleep(HOLD_MS);
+            return { hit: true, round };
+          }
+
+          setFeedback(`wrong · round ${round}`);
+          const pinBit = result.pin_ok ? ` @ (${result.x.toFixed(3)}, ${result.y.toFixed(3)})` : " · no pin";
+          setStatus(
+            `scene ${n}/${NUM_SCENES} — wrong round ${round}/${MAX_ROUNDS}${pinBit}` +
+              (round < MAX_ROUNDS ? " · zooming…" : " · holding 5s"),
+          );
+          log(
+            `scene ${n} round ${round}: WRONG` +
+              (result.pin_ok ? ` @ full (${result.x.toFixed(4)}, ${result.y.toFixed(4)})` : " (no usable pin)") +
+              `\nscene time: ${formatElapsed(sceneElapsedMs())}` + recBit +
+              `\nmodel: ${result.model}\nnote: ${result.note || ""}`,
+          );
+          if (round < MAX_ROUNDS) await sleep(ROUND_PAUSE_MS);
+        }
+        stopSceneTimer();
+        await sleep(HOLD_MS);
+        return { hit: false, round: MAX_ROUNDS };
+      }
+
+      async function run() {
+        if (!SCENES.length) {
+          setStatus("no scenes — add scene-XX.png files");
+          return;
+        }
+        stopped = false;
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        try {
+          const runInfo = await startRun();
+          setStatus(`run ${runInfo.run_id} — starting…`);
+          log(`recording guesses → results/${runInfo.path}`);
+        } catch (err) {
+          setStatus("failed to start run");
+          log(`ERROR starting run: ${err.message || err}`);
+          startBtn.disabled = false;
+          stopBtn.disabled = true;
+          return;
+        }
+        for (const n of SCENES) {
+          if (stopped) break;
+          const outcome = await runScene(n);
+          if (outcome.stopped || stopped) break;
+        }
+        stopSceneTimer();
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        setStatus(
+          stopped ? "stopped" : `done — all ${NUM_SCENES} scenes` + (activeRun ? ` · saved ${activeRun.path}` : ""),
+        );
+        if (!stopped) {
+          log((logEl.textContent || "") + "\n\nrun complete." + (activeRun ? ` Guesses in results/${activeRun.path}` : ""));
+        }
+      }
+
+      startBtn.addEventListener("click", () => { if (!stopped) return; run(); });
+      stopBtn.addEventListener("click", () => {
+        stopped = true;
+        setStatus("stopping after current round…");
+      });
+
+      loadConfig()
+        .then((cfg) => {
+          setStatus(cfg.num_scenes ? `ready — ${cfg.num_scenes} scene(s) · hit Start` : "no scenes found");
+          if (SCENES.length) showScene(SCENES[0]);
+        })
+        .catch((err) => {
+          setStatus("config error");
+          log(String(err.message || err));
+        });
+    </script>
+  </body>
+</html>
