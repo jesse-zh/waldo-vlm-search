@@ -136,6 +136,3 @@ Environment variables:
 - Large scenes are downscaled (max edge 2048) before being sent to the API.
 - Network access to Overshoot is required; typical timeout is 180s per call.
 
-## License
-
-No project LICENSE is included yet — add one before publishing if you intend a specific license. Third-party assets you add (puzzle scans, character art) remain under their original rights; do not commit copyrighted Waldo media unless you have permission.
